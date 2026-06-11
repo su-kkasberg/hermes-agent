@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 
+import httpx
 import pytest
 
 
@@ -389,16 +390,56 @@ class TestErrorResponseShapes:
         assert result.get("success") is False
         assert "error" in result
 
-    def test_searxng_returns_error_dict_when_unconfigured(self) -> None:
+    def test_searxng_search_falls_back_to_html_when_json_is_blocked(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _ensure_plugins_loaded()
         from agent.web_search_registry import get_provider
+        from plugins.web.searxng import provider as searxng_provider
+
+        monkeypatch.setenv("SEARXNG_URL", "http://searxng.example")
+
+        class _FakeResponse:
+            def __init__(self, status_code: int, text: str = "") -> None:
+                self.status_code = status_code
+                self.text = text
+                self._request = httpx.Request("GET", "http://searxng.example/search")
+
+            def raise_for_status(self) -> None:
+                if self.status_code >= 400:
+                    raise httpx.HTTPStatusError(
+                        f"HTTP {self.status_code}", request=self._request, response=httpx.Response(self.status_code, request=self._request)
+                    )
+
+        calls = {"count": 0}
+
+        def _fake_get(url, params=None, timeout=None, headers=None):
+            calls["count"] += 1
+            if params and params.get("format") == "json":
+                return _FakeResponse(403)
+            return _FakeResponse(
+                200,
+                text=(
+                    '<article class="result result-default category-general">'
+                    '<h3><a href="https://example.com/one">First <span class="highlight">Result</span></a></h3>'
+                    '<p class="content">Snippet <span class="highlight">text</span> here</p>'
+                    '</article>'
+                ),
+            )
+
+        monkeypatch.setattr(httpx, "get", _fake_get)
 
         p = get_provider("searxng")
         assert p is not None
-        result = p.search("test", limit=5)
-        assert isinstance(result, dict)
-        assert result.get("success") is False
-        assert "error" in result
+        result = p.search("test query", limit=3)
+        assert result["success"] is True
+        assert result["data"]["web"] == [
+            {
+                "title": "First Result",
+                "url": "https://example.com/one",
+                "description": "Snippet text here",
+                "position": 1,
+            }
+        ]
+        assert calls["count"] == 2
 
     def test_exa_returns_error_dict_when_unconfigured(self) -> None:
         _ensure_plugins_loaded()

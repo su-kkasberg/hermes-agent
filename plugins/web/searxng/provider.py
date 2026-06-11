@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict
+import re
+from html import unescape
+from typing import Any, Dict, List
 
 from agent.web_search_provider import WebSearchProvider
 
@@ -42,6 +44,39 @@ def _searxng_url() -> str:
     if val is None:
         val = os.getenv("SEARXNG_URL", "")
     return (val or "").strip()
+
+
+def _strip_html(text: str) -> str:
+    """Remove HTML tags and normalize whitespace from a snippet."""
+    text = unescape(text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
+
+
+def _parse_html_results(html_text: str, limit: int) -> List[Dict[str, Any]]:
+    """Extract SearXNG result cards from the rendered HTML page."""
+    results: List[Dict[str, Any]] = []
+    article_pattern = re.compile(
+        r'<article\s+class="result[^\"]*"[^>]*>.*?'
+        r'<h3><a\s+href="([^"]+)"[^>]*>(.*?)</a></h3>.*?'
+        r'<p\s+class="content">\s*(.*?)\s*</p>',
+        re.S | re.I,
+    )
+
+    for idx, match in enumerate(article_pattern.finditer(html_text), start=1):
+        results.append(
+            {
+                "title": _strip_html(match.group(2)),
+                "url": unescape(match.group(1)).strip(),
+                "description": _strip_html(match.group(3)),
+                "position": idx,
+            }
+        )
+        if len(results) >= limit:
+            break
+
+    return results
 
 
 class SearXNGWebSearchProvider(WebSearchProvider):
@@ -73,13 +108,12 @@ class SearXNGWebSearchProvider(WebSearchProvider):
         if not base_url:
             return {"success": False, "error": "SEARXNG_URL is not set"}
 
-        params: Dict[str, Any] = {
-            "q": query,
-            "format": "json",
-            "pageno": 1,
-        }
-
-        try:
+        def _json_search() -> Dict[str, Any]:
+            params: Dict[str, Any] = {
+                "q": query,
+                "format": "json",
+                "pageno": 1,
+            }
             resp = httpx.get(
                 f"{base_url}/search",
                 params=params,
@@ -87,11 +121,75 @@ class SearXNGWebSearchProvider(WebSearchProvider):
                 headers={"Accept": "application/json"},
             )
             resp.raise_for_status()
+            data = resp.json()
+            raw_results = data.get("results", [])
+            sorted_results = sorted(
+                raw_results,
+                key=lambda r: float(r.get("score", 0)),
+                reverse=True,
+            )[:limit]
+            web_results = [
+                {
+                    "title": str(r.get("title", "")),
+                    "url": str(r.get("url", "")),
+                    "description": str(r.get("content", "")),
+                    "position": i + 1,
+                }
+                for i, r in enumerate(sorted_results)
+            ]
+            logger.info(
+                "SearXNG search '%s': %d results (from %d raw, limit %d) via JSON",
+                query,
+                len(web_results),
+                len(raw_results),
+                limit,
+            )
+            return {"success": True, "data": {"web": web_results}}
+
+        def _html_search() -> Dict[str, Any]:
+            resp = httpx.get(
+                f"{base_url}/search",
+                params={"q": query},
+                timeout=15,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+            )
+            resp.raise_for_status()
+            web_results = _parse_html_results(resp.text, limit)
+            if not web_results:
+                return {
+                    "success": False,
+                    "error": "SearXNG returned HTML but no search results could be parsed",
+                }
+            logger.info(
+                "SearXNG search '%s': %d results via HTML fallback",
+                query,
+                len(web_results),
+            )
+            return {"success": True, "data": {"web": web_results}}
+
+        try:
+            return _json_search()
         except httpx.HTTPStatusError as exc:
-            logger.warning("SearXNG HTTP error: %s", exc)
+            status = exc.response.status_code
+            logger.warning("SearXNG JSON search failed with HTTP %s; trying HTML fallback", status)
+            if status in {403, 404, 405}:
+                try:
+                    return _html_search()
+                except httpx.HTTPStatusError as html_exc:
+                    logger.warning("SearXNG HTML fallback failed: %s", html_exc)
+                    return {
+                        "success": False,
+                        "error": f"SearXNG returned HTTP {html_exc.response.status_code}",
+                    }
+                except httpx.RequestError as html_exc:
+                    logger.warning("SearXNG HTML fallback request error: %s", html_exc)
+                    return {
+                        "success": False,
+                        "error": f"Could not reach SearXNG at {base_url}: {html_exc}",
+                    }
             return {
                 "success": False,
-                "error": f"SearXNG returned HTTP {exc.response.status_code}",
+                "error": f"SearXNG returned HTTP {status}",
             }
         except httpx.RequestError as exc:
             logger.warning("SearXNG request error: %s", exc)
@@ -99,44 +197,12 @@ class SearXNGWebSearchProvider(WebSearchProvider):
                 "success": False,
                 "error": f"Could not reach SearXNG at {base_url}: {exc}",
             }
-
-        try:
-            data = resp.json()
         except Exception as exc:  # noqa: BLE001
-            logger.warning("SearXNG response parse error: %s", exc)
+            logger.warning("SearXNG search parse error: %s", exc)
             return {
                 "success": False,
-                "error": "Could not parse SearXNG response as JSON",
+                "error": f"Could not parse SearXNG response: {exc}",
             }
-
-        raw_results = data.get("results", [])
-
-        # SearXNG may return a score field; sort descending and cap to limit.
-        sorted_results = sorted(
-            raw_results,
-            key=lambda r: float(r.get("score", 0)),
-            reverse=True,
-        )[:limit]
-
-        web_results = [
-            {
-                "title": str(r.get("title", "")),
-                "url": str(r.get("url", "")),
-                "description": str(r.get("content", "")),
-                "position": i + 1,
-            }
-            for i, r in enumerate(sorted_results)
-        ]
-
-        logger.info(
-            "SearXNG search '%s': %d results (from %d raw, limit %d)",
-            query,
-            len(web_results),
-            len(raw_results),
-            limit,
-        )
-
-        return {"success": True, "data": {"web": web_results}}
 
     def get_setup_schema(self) -> Dict[str, Any]:
         return {
